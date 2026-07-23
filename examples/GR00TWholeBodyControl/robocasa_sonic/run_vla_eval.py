@@ -15,7 +15,6 @@ import time
 import traceback
 
 
-STACK_PORTS = (5555, 5556, 5557, 5580)
 EPISODE_MODULE = "examples.GR00TWholeBodyControl.robocasa_sonic.episode"
 STACK_PROCESS_MARKERS = (
     "g1_deploy_onnx_ref",
@@ -72,14 +71,18 @@ def port_is_free(port):
         sock.close()
 
 
-def wait_for_stack_ports(timeout):
+def stack_ports(args):
+    return (args.camera_port, args.action_zmq_port, args.state_zmq_port, args.keyboard_port)
+
+
+def wait_for_stack_ports(args, timeout):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        busy = [port for port in STACK_PORTS if not port_is_free(port)]
+        busy = [port for port in stack_ports(args) if not port_is_free(port)]
         if not busy:
             return True, []
         time.sleep(1.0)
-    return False, [port for port in STACK_PORTS if not port_is_free(port)]
+    return False, [port for port in stack_ports(args) if not port_is_free(port)]
 
 
 def policy_server_is_reachable(host, port, timeout=3.0):
@@ -131,6 +134,59 @@ def cleanup_stale_stack():
             except ProcessLookupError:
                 pass
         time.sleep(delay)
+
+
+def update_shared_quota(path, callback):
+    with path.open("r+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        state = json.load(handle)
+        result = callback(state)
+        handle.seek(0)
+        json.dump(state, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+        handle.truncate()
+        handle.flush()
+        os.fsync(handle.fileno())
+        return result
+
+
+def claim_shared_slot(args):
+    if args.shared_quota_file is None:
+        return None
+
+    def claim(state):
+        worker = str(os.getpid())
+        if worker in state["claims"]:
+            raise RuntimeError(f"worker {worker} already owns a shared quota slot")
+        if len(state["accepted"]) + len(state["claims"]) >= int(state["target"]):
+            return None
+        slot = int(state["next_slot"])
+        state["next_slot"] = slot + 1
+        state["claims"][worker] = {"slot": slot, "claimed_at": time.time()}
+        return slot
+
+    return update_shared_quota(args.shared_quota_file, claim)
+
+
+def finish_shared_slot(args, slot, accepted_info=None):
+    if args.shared_quota_file is None:
+        return
+
+    def finish(state):
+        claim = state["claims"].pop(str(os.getpid()), None)
+        if claim is None or int(claim["slot"]) != int(slot):
+            raise RuntimeError(f"shared quota slot {slot} is not owned by this worker")
+        if accepted_info is not None:
+            state["accepted"].append(
+                {
+                    "slot": int(slot),
+                    "worker_pid": os.getpid(),
+                    "success": bool(accepted_info.get("success")),
+                    "completed_at": time.time(),
+                }
+            )
+
+    update_shared_quota(args.shared_quota_file, finish)
 
 
 class LoggedProcess:
@@ -241,6 +297,12 @@ def build_deploy_command(args):
         "all",
         "--zmq-host",
         "localhost",
+        "--zmq-port",
+        str(args.action_zmq_port),
+        "--zmq-out-port",
+        str(args.state_zmq_port),
+        "--dds-domain-id",
+        str(args.dds_domain_id),
         "--disable-crc-check",
     ]
     shell_command = "source scripts/setup_env.sh >/dev/null 2>&1\nexec " + " ".join(
@@ -249,7 +311,8 @@ def build_deploy_command(args):
     return ["bash", "-lc", shell_command], deploy_dir
 
 
-def build_vla_command(args):
+def build_vla_command(args, prompt=None):
+    resolved_prompt = prompt if prompt is not None else args.prompt
     return [
         str(args.inference_python),
         "-u",
@@ -262,10 +325,14 @@ def build_vla_command(args):
         "localhost",
         "--camera-port",
         str(args.camera_port),
+        "--action-zmq-port",
+        str(args.action_zmq_port),
+        "--state-zmq-port",
+        str(args.state_zmq_port),
         "--keyboard-zmq-port",
         str(args.keyboard_port),
         "--prompt",
-        args.prompt,
+        resolved_prompt,
         "--embodiment-tag",
         "unitree_g1_sonic",
     ]
@@ -284,6 +351,8 @@ def build_episode_command(args, result_file, video_file, trace_file):
         str(args.style),
         "--robot",
         args.robot,
+        "--mujoco-solver",
+        args.mujoco_solver,
         "--episode-horizon-sec",
         str(args.episode_horizon_sec),
         "--result-file",
@@ -292,6 +361,8 @@ def build_episode_command(args, result_file, video_file, trace_file):
         str(video_file),
         "--trace-file",
         str(trace_file),
+        "--instruction-file",
+        str(result_file.parent / "instruction.json"),
         "--deploy-ready-file",
         str(result_file.parent / "deploy_ready"),
         "--deploy-ready-timeout-sec",
@@ -300,6 +371,10 @@ def build_episode_command(args, result_file, video_file, trace_file):
         str(args.camera_port),
         "--keyboard-port",
         str(args.keyboard_port),
+        "--state-zmq-port",
+        str(args.state_zmq_port),
+        "--dds-domain-id",
+        str(args.dds_domain_id),
         "--vla-camera-width",
         str(args.camera_width),
         "--vla-camera-height",
@@ -380,6 +455,41 @@ def classify_result(info, result_file, video_file):
     return "accepted"
 
 
+def wait_for_instruction(process, path, timeout):
+    deadline = time.monotonic() + timeout
+    last_error = None
+    while time.monotonic() < deadline:
+        if path.is_file():
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                instruction = str(payload["instruction"]).strip()
+                if not instruction:
+                    raise ValueError("empty instruction")
+                if payload.get("mujoco_solver") != "PGS":
+                    raise ValueError(
+                        f"expected PGS, found {payload.get('mujoco_solver')!r}"
+                    )
+                return payload
+            except (
+                OSError,
+                KeyError,
+                TypeError,
+                ValueError,
+                json.JSONDecodeError,
+            ) as error:
+                last_error = error
+        return_code = process.poll()
+        if return_code is not None:
+            raise RuntimeError(
+                f"Episode worker exited before instruction readiness with code {return_code}"
+            )
+        time.sleep(0.1)
+    raise TimeoutError(
+        f"Episode instruction was not ready within {timeout}s"
+        + (f": {last_error!r}" if last_error is not None else "")
+    )
+
+
 def run_attempt(args, run_dir, batch_index, slot_index, attempt_index):
     attempt_dir = (
         run_dir
@@ -391,6 +501,7 @@ def run_attempt(args, run_dir, batch_index, slot_index, attempt_index):
     result_file = attempt_dir / "result.json"
     video_file = attempt_dir / "episode.mp4"
     trace_file = attempt_dir / "control_trace.npz"
+    instruction_file = attempt_dir / "instruction.json"
     info = {
         "batch": batch_index,
         "episode": slot_index,
@@ -402,17 +513,39 @@ def run_attempt(args, run_dir, batch_index, slot_index, attempt_index):
     deploy = None
     vla = None
     worker = None
-    cleanup_stale_stack()
-    ports_ready, busy_ports = wait_for_stack_ports(args.port_timeout_sec)
+    if not args.isolated_stack:
+        cleanup_stale_stack()
+    ports_ready, busy_ports = wait_for_stack_ports(args, args.port_timeout_sec)
     if not ports_ready:
         info.update(kind="infra_ports_busy", accepted=False, busy_ports=busy_ports)
         return info
 
     deploy_command, deploy_cwd = build_deploy_command(args)
     try:
+        worker = LoggedProcess(
+            "episode",
+            build_episode_command(args, result_file, video_file, trace_file),
+            attempt_dir / "episode.log",
+            cwd=Path("/tmp"),
+            env=episode_environment(args),
+        )
+        info["worker_pid"] = worker.pid
+        instruction_payload = wait_for_instruction(
+            worker,
+            instruction_file,
+            args.deploy_timeout_sec,
+        )
+        info["instruction"] = instruction_payload["instruction"]
+        info["mujoco_solver"] = instruction_payload["mujoco_solver"]
+        info["episode_metadata"] = instruction_payload.get("episode_metadata")
+        resolved_prompt = (
+            info["instruction"] if args.prompt == "auto" else args.prompt
+        )
+        info["prompt"] = resolved_prompt
+
         vla = LoggedProcess(
             "vla",
-            build_vla_command(args),
+            build_vla_command(args, resolved_prompt),
             attempt_dir / "vla.log",
             cwd=args.gear_repo,
             env=stack_environment(args),
@@ -428,14 +561,6 @@ def run_attempt(args, run_dir, batch_index, slot_index, attempt_index):
             info.update(kind="infra_vla_not_ready", accepted=False)
             return info
 
-        worker = LoggedProcess(
-            "episode",
-            build_episode_command(args, result_file, video_file, trace_file),
-            attempt_dir / "episode.log",
-            cwd=Path("/tmp"),
-            env=episode_environment(args),
-        )
-        info["worker_pid"] = worker.pid
         ready, message = wait_for_log(
             worker,
             ("[sonic-eval] DDS bridge ready",),
@@ -543,6 +668,13 @@ def config_from_args(args):
         "policy_host": args.policy_host,
         "policy_port": args.policy_port,
         "policy_request_timeout_ms": args.policy_request_timeout_ms,
+        "camera_port": args.camera_port,
+        "action_zmq_port": args.action_zmq_port,
+        "state_zmq_port": args.state_zmq_port,
+        "keyboard_port": args.keyboard_port,
+        "dds_domain_id": args.dds_domain_id,
+        "isolated_stack": args.isolated_stack,
+        "shared_quota_file": str(args.shared_quota_file) if args.shared_quota_file else None,
         "deploy_gpu": args.deploy_gpu,
         "sim_gpu": args.sim_gpu,
         "batches": args.batches,
@@ -552,6 +684,7 @@ def config_from_args(args):
         "style": args.style,
         "robot": args.robot,
         "prompt": args.prompt,
+        "mujoco_solver": args.mujoco_solver,
         "episode_horizon_sec": args.episode_horizon_sec,
         "success_check_hz": args.success_check_hz,
         "camera": {
@@ -572,10 +705,41 @@ def load_or_create_summary(args, run_dir):
     config = config_from_args(args)
     if summary_path.exists():
         summary = json.loads(summary_path.read_text())
-        if summary.get("config") != config:
-            raise RuntimeError(
-                f"Cannot resume {run_dir}: command settings differ from run_summary.json"
-            )
+        previous_config = summary.get("config")
+        if previous_config != config:
+            changed_keys = {
+                key
+                for key in set(previous_config or {}) | set(config)
+                if (previous_config or {}).get(key) != config.get(key)
+            }
+            migratable_port_keys = {
+                "camera_port",
+                "action_zmq_port",
+                "state_zmq_port",
+                "keyboard_port",
+            }
+            if (
+                args.allow_port_migration_on_resume
+                and changed_keys
+                and changed_keys <= migratable_port_keys
+            ):
+                summary.setdefault("config_migrations", []).append(
+                    {
+                        "migrated_at": time.time(),
+                        "kind": "resume_port_migration",
+                        "from": {
+                            key: previous_config[key] for key in sorted(changed_keys)
+                        },
+                        "to": {key: config[key] for key in sorted(changed_keys)},
+                    }
+                )
+                summary["config"] = config
+            else:
+                changed = ", ".join(sorted(changed_keys)) or "unknown"
+                raise RuntimeError(
+                    f"Cannot resume {run_dir}: command settings differ from "
+                    f"run_summary.json (changed: {changed})"
+                )
         summary["complete"] = False
         summary["resumed_at"] = time.time()
         summary.pop("error", None)
@@ -639,12 +803,18 @@ def run(args):
     summary = load_or_create_summary(args, run_dir)
     atomic_write_json(summary_path, summary)
 
-    cleanup_stale_stack()
+    if not args.isolated_stack:
+        cleanup_stale_stack()
     try:
         for batch_index in range(1, args.batches + 1):
             batch = get_batch(summary, batch_index)
             log(f"batch {batch_index}: resuming with {len(batch['accepted'])} accepted episode(s)")
-            while len(batch["accepted"]) < args.episodes_per_batch:
+            while True:
+                shared_slot = claim_shared_slot(args)
+                if args.shared_quota_file is not None and shared_slot is None:
+                    break
+                if args.shared_quota_file is None and len(batch["accepted"]) >= args.episodes_per_batch:
+                    break
                 slot_index = len(batch["accepted"]) + 1
                 episode_dir = run_dir / f"batch_{batch_index:03d}" / f"episode_{slot_index:03d}"
                 first_attempt = next_attempt_index(episode_dir)
@@ -656,7 +826,10 @@ def run(args):
                     log(f"batch {batch_index} episode {slot_index} attempt {attempt_index}")
                     info = run_attempt(args, run_dir, batch_index, slot_index, attempt_index)
                     if info["accepted"]:
+                        if shared_slot is not None:
+                            info["shared_quota_slot"] = shared_slot
                         batch["accepted"].append(info)
+                        finish_shared_slot(args, shared_slot, info)
                         accepted = True
                         log(
                             f"accepted batch={batch_index} episode={slot_index} "
@@ -685,6 +858,7 @@ def run(args):
                     if accepted:
                         break
                 if not accepted:
+                    finish_shared_slot(args, shared_slot)
                     raise RuntimeError(
                         f"Batch {batch_index} episode {slot_index} failed to produce a valid "
                         f"rollout after {args.max_attempts_per_episode} attempts"
@@ -710,7 +884,8 @@ def run(args):
         atomic_write_json(summary_path, summary)
         raise
     finally:
-        cleanup_stale_stack()
+        if not args.isolated_stack:
+            cleanup_stale_stack()
 
 
 def parse_args():
@@ -735,11 +910,34 @@ def parse_args():
     parser.add_argument("--layout", type=int, default=1)
     parser.add_argument("--style", type=int, default=1)
     parser.add_argument("--robot", default="SonicG1")
-    parser.add_argument("--prompt", default="Close the stand mixer head.")
+    parser.add_argument(
+        "--prompt",
+        default="auto",
+        help="Use 'auto' to consume the exact sampled RoboCasa episode instruction.",
+    )
+    parser.add_argument(
+        "--mujoco-solver",
+        choices=("PGS",),
+        default="PGS",
+        help="Closed-loop evaluation is pinned to the RoboCasa PR #212 PGS runtime.",
+    )
     parser.add_argument("--episode-horizon-sec", type=float, default=40.0)
     parser.add_argument("--success-check-hz", type=float, default=10.0)
     parser.add_argument("--camera-port", type=int, default=5555)
+    parser.add_argument("--action-zmq-port", type=int, default=5556)
+    parser.add_argument("--state-zmq-port", type=int, default=5557)
     parser.add_argument("--keyboard-port", type=int, default=5580)
+    parser.add_argument("--dds-domain-id", type=int, default=0)
+    parser.add_argument("--isolated-stack", action="store_true")
+    parser.add_argument(
+        "--allow-port-migration-on-resume",
+        action="store_true",
+        help=(
+            "Permit only camera/action/state/keyboard port changes when resuming "
+            "an existing run, and record the migration in run_summary.json."
+        ),
+    )
+    parser.add_argument("--shared-quota-file", type=Path)
     parser.add_argument("--camera-width", type=int, default=640)
     parser.add_argument("--camera-height", type=int, default=480)
     parser.add_argument("--camera-hz", type=float, default=30.0)
@@ -772,6 +970,8 @@ def parse_args():
         args.output_dir
         or workspace / "sonic_n17_eval" / f"robocasa_sonic_vla_{timestamp()}"
     ).resolve()
+    if args.shared_quota_file is not None:
+        args.shared_quota_file = args.shared_quota_file.resolve()
     return args
 
 
@@ -784,7 +984,12 @@ def main():
         print(json.dumps(config_from_args(args), indent=2, sort_keys=True))
         print(f"deploy cwd: {deploy_cwd}")
         print(f"deploy: {shlex.join(str(value) for value in deploy_command)}")
-        print(f"vla: {shlex.join(build_vla_command(args))}")
+        print(
+            "vla: "
+            + shlex.join(
+                build_vla_command(args, "<sampled RoboCasa episode instruction>")
+            )
+        )
         print(
             "episode: "
             + shlex.join(

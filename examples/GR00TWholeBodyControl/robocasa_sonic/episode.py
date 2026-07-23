@@ -12,29 +12,21 @@ import subprocess
 import time
 
 import cv2
-import mujoco
-import numpy as np
-
-import robosuite
-import robosuite.macros as macros
-from robosuite.controllers import load_composite_controller_config
-from robosuite.scripts.collect_sonic_g1_demos import SONIC_CFG
-from robosuite.utils.sonic.action_sources import DDSActionSource as UpstreamDDSActionSource
-from robosuite.utils.sonic.sources import DDSCommandSource
-
-from robocasa.scripts.collect_sonic_demos import (
-    _apply_runtime,
-    _controller,
-    _print_instruction,
-    _valid_sonic_gains,
-    reset_with_retry,
-)
 from examples.GR00TWholeBodyControl.robocasa_sonic.protocol import (
     BridgeStep,
     ProtocolConfig,
     ProtocolError,
     SonicVLAProtocol,
     valid_body_targets,
+)
+import mujoco
+import numpy as np
+from robocasa.scripts.collect_sonic_demos import (
+    SONIC_MUJOCO_SOLVER,
+    _controller,
+    _print_instruction,
+    _valid_sonic_gains,
+    reset_with_retry,
 )
 from robocasa.utils.sonic_vla_streaming import (
     RoboCasaVLACameraPublisher,
@@ -43,6 +35,12 @@ from robocasa.utils.sonic_vla_streaming import (
     _prepare_image,
 )
 from robocasa.wrappers.enclosing_wall_render_wrapper import EnclosingWallRenderWrapper
+import robosuite
+from robosuite.controllers import load_composite_controller_config
+import robosuite.macros as macros
+from robosuite.scripts.collect_sonic_g1_demos import SONIC_CFG
+from robosuite.utils.sonic.action_sources import DDSActionSource as UpstreamDDSActionSource
+from robosuite.utils.sonic.sources import DDSCommandSource
 
 
 class PolledDDSCommandSource(DDSCommandSource):
@@ -99,14 +97,19 @@ class EvalCameraPublisher(RoboCasaVLACameraPublisher):
     def publish(self, env):
         self._raise_sender_error()
         renderer, scene_option = self._get_live_renderer(env)
-        renderer.update_scene(
-            env.sim.data._data,
-            camera=self.config.camera_name,
-            scene_option=scene_option,
-        )
-        image = _prepare_image(renderer.render(), self.config.flip_vertical)
-        self.last_image = image
-        self._enqueue_image(time.time(), image)
+        timestamp = time.time()
+        timestamps = {}
+        images = {}
+        for camera_name, output_key in zip(self._camera_names, self._output_keys):
+            renderer.update_scene(
+                env.sim.data._data,
+                camera=camera_name,
+                scene_option=scene_option,
+            )
+            images[output_key] = _prepare_image(renderer.render(), self.config.flip_vertical)
+            timestamps[output_key] = timestamp
+        self.last_image = images[self._output_keys[0]]
+        self._enqueue_images(timestamps, images)
         return True
 
 
@@ -156,6 +159,7 @@ def make_eval_env(args, cfg):
         args.environment,
         robots=[args.robot],
         controller_configs=cfg,
+        initialization_noise=None,
         has_renderer=False,
         has_offscreen_renderer=False,
         use_camera_obs=False,
@@ -163,6 +167,7 @@ def make_eval_env(args, cfg):
         layout_ids=args.layout,
         style_ids=args.style,
         control_freq=args.control_freq,
+        mujoco_solver=args.mujoco_solver,
     )
 
 
@@ -170,12 +175,14 @@ def _runtime_summary(args, base):
     post_action_freq = max(1, round(args.control_freq / args.post_action_hz))
     render_freq = max(1, round(args.control_freq / args.render_hz))
     n_substeps = int(round(base.control_timestep / base.model_timestep))
+    solver = mujoco.mjtSolver(int(base.sim.model._model.opt.solver)).name.removeprefix("mjSOL_")
     return {
         "sim_dt": float(args.sim_dt),
         "model_timestep": float(base.model_timestep),
         "control_freq": int(args.control_freq),
         "control_timestep": float(base.control_timestep),
         "n_substeps": int(n_substeps),
+        "mujoco_solver": solver,
         "post_action_hz": float(args.post_action_hz),
         "post_action_freq": int(post_action_freq),
         "render_hz": float(args.render_hz),
@@ -196,14 +203,23 @@ def _assert_collection_runtime(args, base, log=True):
         )
     if runtime["n_substeps"] != 1:
         problems.append(f"n_substeps={runtime['n_substeps']} != 1")
-    if int(getattr(base, "post_action_freq", runtime["post_action_freq"])) != runtime["post_action_freq"]:
+    if runtime["mujoco_solver"] != args.mujoco_solver:
+        problems.append(f"mujoco_solver={runtime['mujoco_solver']} != {args.mujoco_solver}")
+    if (
+        int(getattr(base, "post_action_freq", runtime["post_action_freq"]))
+        != runtime["post_action_freq"]
+    ):
         problems.append(
             f"post_action_freq={getattr(base, 'post_action_freq', None)} != {runtime['post_action_freq']}"
         )
     if int(getattr(base, "render_freq", runtime["render_freq"])) != runtime["render_freq"]:
-        problems.append(f"render_freq={getattr(base, 'render_freq', None)} != {runtime['render_freq']}")
+        problems.append(
+            f"render_freq={getattr(base, 'render_freq', None)} != {runtime['render_freq']}"
+        )
     if problems:
-        raise RuntimeError("Eval runtime does not match SONIC collection settings: " + "; ".join(problems))
+        raise RuntimeError(
+            "Eval runtime does not match SONIC collection settings: " + "; ".join(problems)
+        )
     if log:
         print(f"[sonic-eval] runtime: {runtime}", flush=True)
     return runtime
@@ -481,7 +497,9 @@ def run_episode(args, base, wall, source):
                 min_base_z = min(min_base_z, base_z)
                 if base_z < args.fall_height_threshold:
                     fall_error = f"robot_fell_below_{args.fall_height_threshold:.2f}m"
-                    print(f"[sonic-eval] {fall_error}: base_z={base_z:.3f}, steps={steps}", flush=True)
+                    print(
+                        f"[sonic-eval] {fall_error}: base_z={base_z:.3f}, steps={steps}", flush=True
+                    )
                     break
             if np.isfinite(base_upright):
                 min_base_upright = min(min_base_upright, base_upright)
@@ -579,9 +597,16 @@ def get_args():
     ap.add_argument("--layout", type=int, default=1)
     ap.add_argument("--style", type=int, default=1)
     ap.add_argument("--robot", default="SonicG1")
+    ap.add_argument(
+        "--mujoco-solver",
+        choices=(SONIC_MUJOCO_SOLVER,),
+        default=SONIC_MUJOCO_SOLVER,
+        help="SONIC evaluation is pinned to the PR #212 PGS collection runtime.",
+    )
     ap.add_argument("--result-file", required=True)
     ap.add_argument("--video-file", default=None)
     ap.add_argument("--trace-file", default=None)
+    ap.add_argument("--instruction-file")
     ap.add_argument("--deploy-ready-file")
     ap.add_argument("--deploy-ready-timeout-sec", type=float, default=150.0)
     ap.add_argument("--episode-horizon-sec", type=float, default=40.0)
@@ -602,6 +627,7 @@ def get_args():
     ap.add_argument("--state-zmq-host", default="localhost")
     ap.add_argument("--state-zmq-port", type=int, default=5557)
     ap.add_argument("--state-zmq-topic", default="g1_debug")
+    ap.add_argument("--dds-domain-id", type=int, default=0)
     ap.add_argument("--fall-height-threshold", type=float, default=0.45)
     ap.add_argument("--fall-upright-threshold", type=float, default=0.65)
     ap.add_argument("--vla-camera-port", type=int, default=5555)
@@ -634,6 +660,32 @@ def _write_result(path, result):
     print(f"[sonic-eval] wrote {path}", flush=True)
 
 
+def _write_instruction(
+    path,
+    environment,
+    instruction,
+    runtime,
+    episode_metadata,
+):
+    if not path:
+        return
+    payload = {
+        "environment": environment,
+        "instruction": instruction,
+        "mujoco_solver": runtime["mujoco_solver"],
+        "runtime": runtime,
+        "episode_metadata": episode_metadata,
+    }
+    path = os.path.abspath(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp_path = f"{path}.tmp"
+    with open(tmp_path, "w", encoding="utf-8") as file:
+        json.dump(payload, file, indent=2)
+        file.flush()
+        os.fsync(file.fileno())
+    os.replace(tmp_path, path)
+
+
 def _wait_for_deploy_ready(path, timeout):
     if not path:
         return
@@ -653,15 +705,27 @@ def main():
     base = make_eval_env(args, cfg)
     wall = EnclosingWallRenderWrapper(base, alpha=args.wall_alpha, enabled=True)
     reset_with_retry(wall, base, args)
-    _assert_collection_runtime(args, base)
+    runtime = _assert_collection_runtime(args, base)
     _print_instruction(base)
+    episode_metadata = base.get_ep_meta()
+    instruction = str(episode_metadata.get("lang") or args.environment)
+    _write_instruction(
+        args.instruction_file,
+        args.environment,
+        instruction,
+        runtime,
+        episode_metadata,
+    )
+    print(f"[sonic-eval] instruction ready: {instruction}", flush=True)
     print(
-        f"[sonic-eval] {1.0 / args.sim_dt:.0f} Hz physics | "
-        f"control_freq {args.control_freq}",
+        f"[sonic-eval] {1.0 / args.sim_dt:.0f} Hz physics | control_freq {args.control_freq}",
         flush=True,
     )
+    controller_cfg = _controller(base)._cfg
+    controller_cfg["DOMAIN_ID"] = args.dds_domain_id
+    print(f"[sonic-eval] DDS domain {args.dds_domain_id}", flush=True)
     source = PolledDDSActionSource(
-        _controller(base)._cfg,
+        controller_cfg,
         hand_poll_interval=4,
     )
     source.reset(base)
@@ -669,6 +733,10 @@ def main():
     _wait_for_deploy_ready(args.deploy_ready_file, args.deploy_ready_timeout_sec)
     try:
         result = run_episode(args, base, wall, source)
+        result["environment"] = args.environment
+        result["instruction"] = instruction
+        result["runtime"] = runtime
+        result["episode_metadata"] = episode_metadata
         _write_result(args.result_file, result)
         if args.os_exit_after_eval:
             os._exit(0)

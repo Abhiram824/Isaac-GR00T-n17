@@ -115,6 +115,50 @@ Automatic retries default to one attempt; set `--max-attempts-per-episode`
 explicitly to opt in. No motion-token clamping is enabled. Output goes under
 `/mnt/amlfs-01/shared/robocasa_benchmark/new-robocasa/sonic_n17_eval`.
 
+## Evaluate RoboCasa Atomic Tasks
+
+`eval_n17_atomic_tasks.sh` runs closed-loop evaluation for any task in
+RoboCasa's canonical `ATOMIC_TASK_DATASETS` registry. The original OpenDrawer
+and PickPlaceCounterToStove pair is the backward-compatible default; it is no
+longer handled by separate task-specific arguments.
+
+Every episode is created with `SonicG1` and MuJoCo `PGS`, matching RoboCasa
+PR #212. After reset, the simulator writes the exact sampled episode language
+instruction before the VLA process starts. This is important for PickPlace
+tasks because the prompt names the object that was actually sampled. For
+PickPlaceCounterToStove, PR #212 also constrains the generated plate to the
+front half of the counter for SonicG1.
+
+On the `10.0.8.184` workspace, run:
+
+```bash
+ROOT=/mnt/raid0/workspace/licy
+CHECKPOINT="$ROOT/sonic_n17_runs/<run>/checkpoint-5000"
+OUTPUT="$ROOT/evals/groot_n17_atomic_closed_loop/<run>/checkpoint-5000"
+
+cd "$ROOT/Isaac-GR00T"
+bash examples/GR00TWholeBodyControl/robocasa_sonic/eval_n17_atomic_tasks.sh \
+  --checkpoint "$CHECKPOINT" \
+  --output-dir "$OUTPUT" \
+  --tasks OpenDrawer PickPlaceCounterToStove \
+  --closed-loop-episodes 30 \
+  --max-attempts-per-episode 2
+```
+
+Use `--tasks all` for all atomic tasks, or pass any subset as whitespace- or
+comma-separated names. `--list-tasks` prints the catalog from the checked-out
+RoboCasa version. `--eight-gpu` shards the selected tasks over two isolated
+policy/deploy/simulator pipelines on GPUs 0-5. Layout and style default to `-1`,
+so each task samples only from its supported kitchen layouts and styles; an
+explicit excluded layout or style is rejected before evaluation starts.
+
+The combined machine-readable report is `evaluation_summary.json`; detailed
+per-task reports are under `closed_loop/tasks/<Task>/run_summary.json`. At
+startup the evaluator hard-links the model and processor files into
+`checkpoint_snapshot/`, so training checkpoint retention cannot remove the
+checkpoint while a long closed-loop run is still using it. The legacy
+`eval_n17_cleaned_two_tasks.sh` entrypoint delegates to the atomic evaluator.
+
 ### Startup protocol
 
 `protocol.py` follows SONIC's documented `k -> i -> p` sequence without using

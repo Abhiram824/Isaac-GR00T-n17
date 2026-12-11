@@ -6,7 +6,7 @@ REPO="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 WORKSPACE_ROOT="${WORKSPACE_ROOT:-$(cd "${REPO}/.." && pwd)}"
 
 GEAR_REPO="${GEAR_REPO:-${WORKSPACE_ROOT}/GR00T-WholeBodyControl}"
-ROBOCASA_REPO="${ROBOCASA_REPO:-${WORKSPACE_ROOT}/robocasa-dev-sonic-vla}"
+ROBOCASA_REPO="${ROBOCASA_REPO:-${WORKSPACE_ROOT}/robocasa-g1}"
 ROBOSUITE_REPO="${ROBOSUITE_REPO:-${WORKSPACE_ROOT}/robosuite}"
 
 if [ -x "${REPO}/.venv/bin/python" ]; then
@@ -47,11 +47,9 @@ if [ -d "${ROBOCASA_REPO}" ] && [ -d "${GEAR_REPO}" ]; then
   SIM_PY="${SIM_PY:-${GEAR_REPO}/.venv_sim/bin/python}"
   if [ -x "${SIM_PY}" ]; then
     PYTHONPATH="${GEAR_REPO}:${REPO}:${ROBOCASA_REPO}:${ROBOSUITE_REPO}:${PYTHONPATH:-}" "${SIM_PY}" - <<'PY'
-from examples.GR00TWholeBodyControl.robocasa_sonic import episode, protocol, run_vla_eval
-import robocasa.scripts.collect_sonic_demos
+from examples.GR00TWholeBodyControl.robocasa_sonic import run_eval, sim_episode
 
 print("[check] Isaac N1.7 eval modules: ok")
-print("[check] collect_sonic_demos import: ok")
 PY
   else
     echo "[check] skip RoboCasa import; missing ${SIM_PY}"

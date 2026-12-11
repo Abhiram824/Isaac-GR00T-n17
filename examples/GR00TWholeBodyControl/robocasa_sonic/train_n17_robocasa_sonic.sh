@@ -6,7 +6,7 @@ usage() {
 Train GR00T N1.7 for RoboCasa SONIC.
 
 Environment overrides:
-  DATASET_PATH              LeRobot dataset path.
+  DATASET_PATH              LeRobot dataset path; separate several with ':'.
   BASE_MODEL_PATH           Base checkpoint. Default: nvidia/GR00T-N1.7-3B
   RUN_ROOT                  Output root.
   OUTPUT_DIR                Exact output directory.
@@ -47,10 +47,14 @@ export GLOBAL_BATCH_SIZE="${GLOBAL_BATCH_SIZE:-32}"
 export DATALOADER_NUM_WORKERS="${DATALOADER_NUM_WORKERS:-4}"
 export USE_WANDB="${USE_WANDB:-1}"
 
-if [ ! -d "${DATASET_PATH}" ]; then
-  echo "Dataset path does not exist: ${DATASET_PATH}" >&2
-  exit 1
-fi
+# DATASET_PATH may list several datasets separated by ':' (multitask training).
+IFS=':' read -r -a DATASET_PATHS <<< "${DATASET_PATH}"
+for path in "${DATASET_PATHS[@]}"; do
+  if [ ! -d "${path}" ]; then
+    echo "Dataset path does not exist: ${path}" >&2
+    exit 1
+  fi
+done
 
 mkdir -p "${OUTPUT_DIR}"
 

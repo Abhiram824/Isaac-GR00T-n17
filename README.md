@@ -4,8 +4,11 @@ This fork of [Isaac-GR00T](https://github.com/NVIDIA/Isaac-GR00T) (N1.7) trains 
 GR00T N1.7 on [RoboCasa-G1](https://github.com/robocasa/robocasa-g1): kitchen tasks for the
 Unitree G1 humanoid driven by the SONIC whole-body controller. The policy outputs SONIC's
 64-value motion token plus two 7-joint Dex3 hand targets (embodiment `UNITREE_G1_SONIC`).
-For GR00T itself (model, installation on other platforms, other embodiments) see the
-upstream repository.
+Checkpoints are scored on the RoboCasa-G1 benchmark in two ways: a **sync** eval, where the
+simulator pauses while the policy infers (the benchmark protocol), and an **async** eval, where
+the real SONIC controller and the simulator run in real time while the policy infers, as on
+the robot. For GR00T itself (model, installation on other platforms, other embodiments) see
+the upstream repository.
 
 Everything for RoboCasa-G1 lives in `examples/GR00TWholeBodyControl/robocasa_sonic/`:
 
@@ -22,16 +25,16 @@ Everything for RoboCasa-G1 lives in `examples/GR00TWholeBodyControl/robocasa_son
 Checkpoint `g1_n17_multitask_40k_b256` (step 40,000), trained on all 40 RoboCasa-G1 training
 tasks; RoboCasa-G1 benchmark, 50 tasks x 30 episodes:
 
-| Split | Sync eval (MuJoCo 3.3.1) |
-| --- | ---: |
-| Atomic-Seen (25 tasks) | 278/750 (37.1%) |
-| Composite-Seen (15 tasks) | 139/450 (30.9%) |
-| Composite-Unseen (10 tasks) | 49/300 (16.3%) |
-| **Overall** | **466/1500 (31.1%)** |
+| Split | Sync eval (MuJoCo 3.3.1) | Async eval (MuJoCo 3.9.0) |
+| --- | ---: | ---: |
+| Atomic-Seen (25 tasks) | 278/750 (37.1%) | in progress |
+| Composite-Seen (15 tasks) | 139/450 (30.9%) | in progress |
+| Composite-Unseen (10 tasks) | 49/300 (16.3%) | in progress |
+| **Overall** | **466/1500 (31.1%)** | in progress |
 
 Composite-Unseen is carried by RotatePan (27/30; its success check accepts any 15° turn of
 the pan, close to the seen TiltPan) and OrganizeVegetables (11/30); the other eight unseen
-tasks score 11/240. The async eval of the same checkpoint is in progress.
+tasks score 11/240.
 
 ## Setup
 

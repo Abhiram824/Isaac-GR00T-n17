@@ -146,15 +146,6 @@ retried once with the same seed, then recorded as `rtf_violation` (a failure, li
 summary). Three violations in a row on one stack stop the run (`<out-dir>/STOP`), since that
 points at the machine; delete the file to resume.
 
-Physics sets the budget: a kitchen step takes 1-2.5 ms on a 5.7 GHz desktop core with MuJoCo
-3.9.0 (up to 4.6 ms in the heaviest scenes, which then miss real time), and 3.5-5 ms on Xeon
-8480C or Gold 5320 cores, which is too slow. Rendering the 640x480 ego camera costs 0.5-1 ms
-per frame on the GPU. Pin each simulator to its own performance core with `--sim-cpus`
-(the stack's other processes are kept off those cores), run only as many stacks as the GPU
-holds (each keeps a PolicyServer and TensorRT engines; three fit in 32 GB), and keep other
-work off the machine. Check the per-second `[rtf]` lines in
-`episodes/*/*/attempt_*/sim.log` on a new machine first.
-
 ## Serve A Checkpoint
 
 ```bash
